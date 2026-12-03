@@ -3391,6 +3391,16 @@ class Engine:
             self._set_phase("échec : " + self.error[:120])
             log.exception("Échec du chargement")
 
+    def after_fork(self):
+        """gunicorn (surtout avec --preload) copie l'objet dans le processus de travail mais PAS les threads qui
+        chargeaient l'historique : le chargement reste figé sur « démarrage ». On remet à zéro ce qui était en cours."""
+        for name in ("lock", "pred_lock", "watch_lock", "pre_lock"):
+            setattr(self, name, threading.Lock())
+        if not self.ready.is_set():
+            if not isinstance(self.store, store_mod.SheetsStore):
+                self.store = None
+            self.phase, self.phase_ts, self.t_start = "pas encore démarré", time.time(), time.time()
+
     def warmup_with_retry(self, tries: int = 6):
         """Relance le chargement si un site de données ne répond pas (les fichiers déjà reçus restent en cache)."""
         for attempt in range(1, tries + 1):
@@ -4589,7 +4599,7 @@ log = logging.getLogger("app")
 app = Flask(__name__)
 engine = Engine.from_env()
 SECRET = tg.webhook_secret(engine.token) if engine.token else ""
-_started = False
+_started_pid = None          # processus qui a lancé les threads (gunicorn --preload copie l'objet mais pas les threads)
 _start_lock = threading.Lock()
 
 
@@ -4615,11 +4625,15 @@ def _register_webhook():
 
 def start_background():
     """Chargement des données + webhook, une seule fois par processus."""
-    global _started
+    global _started_pid
     with _start_lock:
-        if _started:
+        pid = os.getpid()
+        if _started_pid == pid:
             return
-        _started = True
+        if _started_pid is not None:                     # on est dans un processus copié : les threads n'y existent plus
+            log.warning("Nouveau processus (%s -> %s) : relance du chargement", _started_pid, pid)
+            engine.after_fork()
+        _started_pid = pid
     threading.Thread(target=engine.warmup_with_retry, daemon=True, name="warmup").start()
     threading.Thread(target=_register_webhook, daemon=True, name="webhook").start()
     if config.env("WATCH") != "0":                       # WATCH=0 désactive la surveillance automatique des cotes
@@ -4628,8 +4642,16 @@ def start_background():
         threading.Thread(target=engine.prematch_loop, daemon=True, name="prematch").start()
 
 
-if os.environ.get("BOTFOOT_NO_AUTOSTART") != "1":
-    start_background()
+# Pas de démarrage à l'import : gunicorn peut importer l'application dans un processus « maître » puis copier l'objet
+# dans le processus de travail SANS ses threads. Le chargement démarre donc à la première visite (le contrôle de santé
+# de Render passe dès le lancement), dans le processus qui répond vraiment.
+
+
+@app.before_request
+def _ensure_started():
+    """Filet de sécurité : à la première visite d'un processus, on vérifie que le chargement tourne bien."""
+    if os.environ.get("BOTFOOT_NO_AUTOSTART") != "1":
+        start_background()
 
 
 @app.get("/")
@@ -4645,7 +4667,8 @@ def ping():
 @app.get("/health")
 def health():
     return jsonify(ok=True, ready=engine.ready.is_set(), phase=engine.phase, error=engine.error or None,
-                   memoire=getattr(engine.store, "kind", None))
+                   memoire=getattr(engine.store, "kind", None), pid=os.getpid(),
+                   threads=sorted(t.name for t in threading.enumerate() if not t.name.startswith("Thread-")))
 
 
 @app.route("/run", methods=["GET", "POST"])
@@ -4671,4 +4694,6 @@ def webhook(secret):
 
 
 if __name__ == "__main__":
+    if os.environ.get("BOTFOOT_NO_AUTOSTART") != "1":
+        start_background()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
