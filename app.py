@@ -290,6 +290,14 @@ PREMATCH_TAVILY_PER_DAY = 22  # recherches Tavily par jour pour les compositions
 KEEP_MARGIN = 0.3             # le marché du matin est gardé s'il reste aussi bon (même niveau, score à moins de 0,3 du meilleur)
 LINEUP_CACHE_MIN = 20         # une recherche de compositions reste valable 20 min
 STANDINGS_TTL = 6 * 3600
+CORNERS_PRIORITY = True       # spécialité du bot : un bon pari corners passe avant les autres marchés (sauf un « Fort »)
+CORNERS_BONUS = 6.0           # bonus de score d'un pari corners (un « Moyen » vaut environ 5,6 ; un « Fort » dépasse 10)
+SQUADS_TTL = 24 * 3600        # effectifs officiels (football-data.org) gardés 24 h
+SCORERS_TTL = 12 * 3600       # meilleurs buteurs gardés 12 h
+KEY_PLAYER_IMPORTANCE = 0.6   # un absent d'importance >= 0,6 (gardien, meilleur buteur...) compte comme « absence majeure »
+ABSENCE_MAX_SHIFT = 0.06      # les absences peuvent déplacer une probabilité de 6 points au plus
+AI_REVIEW = True              # relecture finale par l'IA (peut garder ou changer de marché parmi les options chiffrées)
+AI_MIN_CONFIDENCE = 0.6
 MORNING_FULL = False          # False : l'analyse automatique du matin n'envoie qu'un résumé ; True : tout, comme /run
 
 # --- Services externes
@@ -1446,10 +1454,11 @@ def min_odds(c: dict) -> float | None:
 
 def _score(c: dict, tier: str) -> float:
     w = FAMILY_WEIGHT.get(c["family"], 0.85)
+    bonus = config.CORNERS_BONUS if (config.CORNERS_PRIORITY and c["family"] == "corners") else 0.0   # spécialité du bot
     if tier in ("Fort", "Moyen"):
-        return 10 * (tier == "Fort") + 5 * (tier == "Moyen") + (c["ev"] or 0) * 10 + c["prob"]
+        return 10 * (tier == "Fort") + 5 * (tier == "Moyen") + (c["ev"] or 0) * 10 + c["prob"] + bonus
     # préfère les cotes justes proches de 1,45 et les marchés à faible marge (cote publique connue) aux marchés sans cote
-    return w * (c["prob"] - 0.6 * abs((c["fair"] or 9) - 1.45)) + (c["ev"] if c["has_odds"] else -0.06)
+    return w * (c["prob"] - 0.6 * abs((c["fair"] or 9) - 1.45)) + (c["ev"] if c["has_odds"] else -0.06) + bonus
 
 
 def select_singles(cands: list[dict], max_picks: int | None = None, per_match: int = 1) -> list[dict]:
@@ -1864,6 +1873,154 @@ def research_lineups(home: str, away: str, league: str, tavily_key: str, groq_ke
     if info:
         info["sources"] = [sn["url"] for sn in uniq[:3]]
     return info
+
+
+# --------------------------------------------------------------------------------------------- vérification des joueurs
+_REASON = re.compile(r"^(.*?)\s*(?:\((.*)\))?\s*$", re.S)
+
+
+def split_entry(entry: str) -> tuple[str, str]:
+    """« L. Pellegrini (blessure à la cuisse) » -> (« L. Pellegrini », « blessure à la cuisse »)."""
+    m = _REASON.match(str(entry).strip())
+    return ((m.group(1) or "").strip(), (m.group(2) or "").strip()) if m else (str(entry).strip(), "")
+
+
+def match_player(raw: str, squad: list[dict]) -> dict | None:
+    """Retrouve le joueur de l'effectif officiel qui correspond à un nom lu sur le web (« Fabian Ruiz », « L. Pellegrini »).
+    Un nom de famille commun ne suffit pas quand l'initiale donnée ne correspond pas (deux Pellegrini)."""
+    name, _ = split_entry(raw)
+    toks = [t for t in names.normalize(name).split() if t]
+    long_toks = [t for t in toks if len(t) >= 3]
+    if not long_toks:
+        return None
+    for p in squad or []:
+        pt = names.normalize(p.get("name", "")).split()
+        shared = [t for t in long_toks if t in pt]
+        if not shared:
+            continue
+        first = toks[0] if len(toks) > 1 and toks[0] not in shared else ""
+        if first:
+            rest = [t for t in pt if t not in shared]
+            if len(first) <= 2:                                   # initiale seule (« L. »)
+                ok = any(t.startswith(first[0]) for t in rest)
+            else:                                                  # prénom (« Luca », « Dani » pour « Daniel »)
+                ok = any(t.startswith(first) or (len(t) >= 3 and first.startswith(t)) for t in rest)
+            if not ok:
+                continue
+        return p
+    return None
+
+
+def player_importance(player: dict, scorers: list[dict] | None) -> float:
+    """Importance d'un joueur (0 à 1) : son poste + sa production (buts et passes) parmi les meilleurs de son équipe."""
+    pos = (player.get("pos") or "").lower()
+    if "goalkeeper" in pos:
+        base = 0.6
+    elif "defen" in pos or "back" in pos:
+        base = 0.3
+    elif "midfield" in pos:
+        base = 0.3
+    elif "offen" in pos or "forward" in pos or "winger" in pos or "attack" in pos:
+        base = 0.35
+    else:
+        base = 0.25
+    bonus = 0.0
+    if scorers:
+        hit = match_player(player.get("name", ""), scorers)
+        if hit:
+            ga = hit.get("goals", 0) + hit.get("assists", 0)
+            bonus = 0.5 if scorers[0] is hit else 0.3 if ga >= 5 else 0.15 if ga >= 3 else 0.0
+    return round(min(1.0, base + bonus), 2)
+
+
+def _route(entries, own, other, scorers_own):
+    """Trie les joueurs d'une liste : (gardés, déplacés vers l'autre équipe, ignorés)."""
+    kept, moved, dropped = [], [], []
+    for e in entries or []:
+        name, reason = split_entry(e)
+        p = match_player(name, own)
+        if p:
+            kept.append({"entry": f"{p['name']} ({reason})" if reason else p["name"], "name": p["name"], "pos": p.get("pos", ""),
+                         "reason": reason, "importance": player_importance(p, scorers_own)})
+            continue
+        q = match_player(name, other)
+        (moved if q else dropped).append((e, q))
+    return kept, moved, dropped
+
+
+def verify_players(info: dict | None, squads: dict, home: str, away: str, scorers: dict | None = None) -> dict | None:
+    """Vérifie chaque joueur cité contre l'effectif officiel : un joueur de l'autre équipe est remis dans la bonne équipe,
+    un nom inconnu est ignoré. Ajoute « absent_players » (poste, importance) et recalcule « key_absence » sur les seuls
+    joueurs vérifiés. Sans effectifs disponibles, l'information est rendue telle quelle."""
+    if not info:
+        return info
+    sq_h, sq_a = (squads or {}).get(home) or [], (squads or {}).get(away) or []
+    if not sq_h or not sq_a:
+        return info
+    sc_h, sc_a = (scorers or {}).get(home) or [], (scorers or {}).get(away) or []
+    out = dict(info)
+    ah, mh, dh = _route(info.get("absences_home"), sq_h, sq_a, sc_h)
+    aa, ma, da = _route(info.get("absences_away"), sq_a, sq_h, sc_a)
+    for e, q in mh:                                           # listé chez l'hôte mais joueur de l'extérieur
+        aa.append({"entry": f"{q['name']} ({split_entry(e)[1]})" if split_entry(e)[1] else q["name"], "name": q["name"],
+                   "pos": q.get("pos", ""), "reason": split_entry(e)[1], "importance": player_importance(q, sc_a)})
+    for e, q in ma:
+        ah.append({"entry": f"{q['name']} ({split_entry(e)[1]})" if split_entry(e)[1] else q["name"], "name": q["name"],
+                   "pos": q.get("pos", ""), "reason": split_entry(e)[1], "importance": player_importance(q, sc_h)})
+    out["absences_home"], out["absences_away"] = [x["entry"][:60] for x in ah][:5], [x["entry"][:60] for x in aa][:5]
+    out["absent_players"] = {"home": ah[:6], "away": aa[:6]}
+    out["unverified"] = len(dh) + len(da)
+    out["corrected"] = len(mh) + len(ma)
+    big = any(x["importance"] >= config.KEY_PLAYER_IMPORTANCE for x in ah + aa)
+    out["key_absence"] = bool(big or (info.get("key_absence") and (ah or aa)))
+    for team_key, own, other in (("home", sq_h, sq_a), ("away", sq_a, sq_h)):            # compositions et banc
+        for k in (f"xi_{team_key}", f"bench_{team_key}"):
+            kept, _moved, _dropped = _route(info.get(k), own, other, None)
+            out[k] = [x["entry"] for x in kept]
+    if out.get("status") in ("officielle", "probable") and not (len(out.get("xi_home") or []) >= 9 and len(out.get("xi_away") or []) >= 9):
+        out["status"] = "inconnue"
+        out["xi_home"], out["xi_away"], out["bench_home"], out["bench_away"] = [], [], [], []
+    return out
+
+
+def absence_impact(info: dict | None) -> dict:
+    """Poids des absences vérifiées par équipe : « att » (milieux et attaquants) et « def » (gardien et défenseurs), 0 à 1."""
+    res = {"home": {"att": 0.0, "def": 0.0}, "away": {"att": 0.0, "def": 0.0}}
+    for side in ("home", "away"):
+        for x in ((info or {}).get("absent_players") or {}).get(side, []):
+            pos = (x.get("pos") or "").lower()
+            kind = "def" if ("goalkeeper" in pos or "defen" in pos or "back" in pos) else "att"
+            res[side][kind] = min(1.0, res[side][kind] + float(x.get("importance", 0.0)))
+    return res
+
+
+# --------------------------------------------------------------------------------------------- relecture finale par l'IA
+REVIEW_SYSTEM = (
+    "Tu es un analyste de paris football prudent et indépendant. Tu reçois un match, le pari retenu par un calcul statistique "
+    "et d'autres options chiffrées (les probabilités viennent d'un modèle : tu ne les modifies pas et tu n'en inventes aucune). "
+    "Tu reçois aussi le contexte vérifié : absences avec poste et importance, compositions, classement, forme, mouvement des cotes. "
+    "Décide de GARDER le pari ou de CHANGER pour une des options listées, si le contexte le justifie clairement. Cherche le meilleur "
+    "équilibre entre probabilité de gain et cote ; un pari un peu moins probable mais mieux payé est acceptable. "
+    "N'utilise que les données fournies, n'invente aucun fait. Ne propose que des codes présents dans la liste. "
+    'Réponds UNIQUEMENT par un objet JSON : {"action": "keep"|"switch", "code": "<code de la liste>", '
+    '"reason": "<120 caractères maximum, en français, factuel>", "confidence": <nombre entre 0 et 1>}'
+)
+
+
+def review_pick(ctx: dict, groq_key: str) -> dict | None:
+    """Relecture par l'IA. Renvoie {action, code, reason, confidence} validé, ou None (clé absente, erreur, réponse invalide)."""
+    allowed = {o["code"] for o in ctx.get("options", [])}
+    data = groq_json(REVIEW_SYSTEM, json.dumps(ctx, ensure_ascii=False, default=str), groq_key)
+    if not isinstance(data, dict) or data.get("action") not in ("keep", "switch"):
+        return None
+    code = str(data.get("code") or "")
+    if data["action"] == "switch" and code not in allowed:
+        return None
+    try:
+        conf = max(0.0, min(1.0, float(data.get("confidence"))))
+    except (TypeError, ValueError):
+        conf = 0.0
+    return {"action": data["action"], "code": code, "reason": str(data.get("reason") or "").strip()[:140], "confidence": conf}
 '''
 
 # ======== botfoot/sources.py ========
@@ -2171,6 +2328,72 @@ def fetch_standings(league: str, token: str, teams: list) -> dict:
     except Exception as exc:
         log.warning("football-data.org classement indisponible : %s", exc)
         return {}
+
+
+# ---------------------------------------------------------------------------------------- effectifs et buteurs (football-data.org)
+_SQUADS_CACHE: dict = {}         # championnat -> (heure, {nom historique: [{"name", "pos"}]})
+_SCORERS_CACHE: dict = {}        # championnat -> (heure, {nom historique: [{"name", "goals", "assists"}]})
+
+
+def parse_squads(payload: dict) -> dict:
+    """Réponse /competitions/{code}/teams -> {nom de l'équipe: [{name, pos}]} (effectif officiel)."""
+    out = {}
+    for t in (payload or {}).get("teams", []):
+        nm = t.get("name") or t.get("shortName")
+        sq = [{"name": str(p.get("name") or ""), "pos": str(p.get("position") or "")}
+              for p in (t.get("squad") or []) if p.get("name")]
+        if nm and sq:
+            out[nm] = sq
+    return out
+
+
+def parse_scorers(payload: dict) -> dict:
+    """Réponse /competitions/{code}/scorers -> {nom de l'équipe: [{name, goals, assists}]}, du meilleur au moins bon."""
+    out: dict = {}
+    for s in (payload or {}).get("scorers", []):
+        pl, tm = s.get("player") or {}, s.get("team") or {}
+        nm, team = pl.get("name"), tm.get("name") or tm.get("shortName")
+        if nm and team:
+            out.setdefault(team, []).append({"name": str(nm), "goals": int(s.get("goals") or 0),
+                                             "assists": int(s.get("assists") or 0)})
+    for lst in out.values():
+        lst.sort(key=lambda x: -(x["goals"] + x["assists"]))
+    return out
+
+
+def _fd_cached(cache: dict, league: str, token: str, teams: list, path: str, params: dict | None, parser, ttl: float) -> dict:
+    code = config.FD_ORG_CODES.get(league)
+    if not token or not code:
+        return {}
+    hit = cache.get(league)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    try:
+        r = http_get(f"https://api.football-data.org/v4/competitions/{code}/{path}", params=params,
+                     headers={"X-Auth-Token": token})
+        if r.status_code != 200:
+            log.warning("football-data.org %s %s : %s", path, league, r.status_code)
+            return {}
+        out = {}
+        for nm, rows in parser(r.json()).items():
+            mapped = names.match_team(nm, teams)
+            if mapped:
+                out[mapped] = rows
+        cache[league] = (time.time(), out)
+        return out
+    except Exception as exc:
+        log.warning("football-data.org %s indisponible : %s", path, exc)
+        return {}
+
+
+def fetch_squads(league: str, token: str, teams: list) -> dict:
+    """Effectifs officiels du championnat, indexés par nom de l'HISTORIQUE. {} si indisponible."""
+    return _fd_cached(_SQUADS_CACHE, league, token, teams, "teams", None, parse_squads, config.SQUADS_TTL)
+
+
+def fetch_scorers(league: str, token: str, teams: list) -> dict:
+    """Meilleurs buteurs et passeurs du championnat par équipe (nom de l'HISTORIQUE). {} si indisponible."""
+    return _fd_cached(_SCORERS_CACHE, league, token, teams, "scorers", {"limit": 100}, parse_scorers, config.SCORERS_TTL)
 
 
 # ---------------------------------------------------------------------------------------- assemblage
@@ -2741,11 +2964,103 @@ def best_pick(cands: list[dict], info: dict | None = None, keep_code: str | None
                 if it["tier"] == chosen["tier"] and sc >= top_score - config.KEEP_MARGIN:
                     chosen = it
                 break
+    return _finish(chosen, keep_code)
+
+
+def _finish(chosen: dict, keep_code: str | None) -> dict:
     chosen = dict(chosen)
     chosen["stake_pct"] = picks.stake_pct(chosen, chosen["tier"])
     chosen["min_odds"] = picks.min_odds(chosen)
     chosen["kept"] = chosen["code"] == keep_code
     return chosen
+
+
+def pick_from_candidate(cands: list[dict], code: str, info: dict | None = None, keep_code: str | None = None) -> dict | None:
+    """Le candidat `code` comme pari final (même traitement que best_pick), ou None s'il ne passe aucun niveau."""
+    for c in cands:
+        if c["code"] == code:
+            t = picks.tier_of(c)
+            if not t:
+                return None
+            return _finish(research.apply_research(dict(c, tier=t), info), keep_code)
+    return None
+
+
+def review_options(cands: list[dict], info: dict | None, current: dict, limit: int = 6,
+                   families: set | None = None) -> list[dict]:
+    """Options chiffrées présentées à l'IA : les meilleurs marchés par score (au moins un marché corners s'il y en a)."""
+    cands = [c for c in cands if not families or c["family"] in families]
+    scored = []
+    for c in cands:
+        t = picks.tier_of(c)
+        if t:
+            scored.append((picks._score(c, research.apply_research(dict(c, tier=t), info)["tier"]), c, t))
+    scored.sort(key=lambda x: -x[0])
+    chosen, seen = [], set()
+    for _sc, c, t in scored:
+        if c["code"] not in seen and len(chosen) < limit:
+            seen.add(c["code"])
+            chosen.append((c, t))
+    if config.CORNERS_PRIORITY and not any(c["family"] == "corners" for c, _ in chosen):
+        for _sc, c, t in scored:
+            if c["family"] == "corners":
+                chosen[-1:] = [(c, t)]
+                seen.add(c["code"])
+                break
+    if current and current["code"] not in {c["code"] for c, _ in chosen}:
+        chosen = chosen[: limit - 1] + [(current, current.get("tier", "Observation"))]
+    return [{"code": c["code"], "label": c["label"], "prob_pct": round(100 * c["prob"]),
+             "cote": round(c["odds"], 2) if c.get("has_odds") and c.get("odds") else None,
+             "cote_minimale": picks.min_odds(c), "niveau": t} for c, t in chosen]
+
+
+# ---------------------------------------------------------------------------------------------- effet des absences
+def adjust_for_absences(cands: list[dict], impact: dict | None) -> list[dict]:
+    """Déplace légèrement (6 points au plus) les probabilités de buts, de résultat et de handicap selon les absences vérifiées :
+    des attaquants absents font baisser les buts de leur équipe, des défenseurs ou un gardien absents les font monter.
+    Corners, cartons et tirs ne sont pas modifiés (pas de base solide). Les candidats d'origine ne sont pas modifiés."""
+    if not impact:
+        return cands
+    h, a = impact.get("home", {}), impact.get("away", {})
+    att_h, def_h, att_a, def_a = h.get("att", 0.0), h.get("def", 0.0), a.get("att", 0.0), a.get("def", 0.0)
+    if not (att_h or def_h or att_a or def_a):
+        return cands
+    cap = config.ABSENCE_MAX_SHIFT
+    clamp = lambda v: max(-cap, min(cap, v))
+    d_goals = clamp(0.03 * (def_h + def_a) - 0.03 * (att_h + att_a))                # + : plus de buts
+    d_home = clamp((0.04 * att_a + 0.03 * def_a) - (0.04 * att_h + 0.03 * def_h))  # + : l'équipe à domicile gagne en force
+    out = []
+    for c in cands:
+        code, fam = c["code"], c["family"]
+        d = 0.0
+        if code.startswith("G_O"):
+            d = d_goals
+        elif code.startswith("G_U"):
+            d = -d_goals
+        elif code == "BTTS_Y":
+            d = d_goals * 0.5
+        elif code == "BTTS_N":
+            d = -d_goals * 0.5
+        elif code in ("1", "DNB1", "AH_H") or code.startswith("AH_H"):
+            d = d_home * (1.0 if code == "1" else 0.7)
+        elif code in ("2", "DNB2") or code.startswith("AH_A"):
+            d = -d_home * (1.0 if code == "2" else 0.7)
+        elif code == "1X":
+            d = d_home * 0.6
+        elif code == "X2":
+            d = -d_home * 0.6
+        if abs(d) < 1e-9:
+            out.append(c)
+            continue
+        n = dict(c)
+        n["prob"] = max(0.01, min(0.99, c["prob"] + d))
+        n["lose"] = max(0.0, min(1.0, c["lose"] - d))
+        n["fair"] = 1.0 / n["prob"]
+        n["ev"] = (n["prob"] * (c["odds"] - 1.0) - n["lose"]) if c.get("odds") else None
+        n["adj"] = round(d, 3)
+        n["prob_model"] = c["prob"]
+        out.append(n)
+    return out
 
 
 def fallback_pick(cands: list[dict], families: set | None = None) -> dict | None:
@@ -2911,6 +3226,11 @@ def fmt_short(p: dict, changed_from: str | None = None, odds_stale: bool = False
         lines.append(f"Cote minimale {od(p.get('min_odds'))} · Chances de gain {pc(p['prob'])}")
     if changed_from:
         lines.append(f"🔄 Marché changé (avant : {E(changed_from)})")
+    if p.get("ai_switched") and p.get("ai_note"):
+        lines.append(f"🧠 {E(p['ai_note'])}")
+    adj = p.get("adj")
+    if adj and abs(adj) >= 0.02:
+        lines.append(f"📉 Probabilité ajustée pour les absences ({adj * 100:+.0f} points)")
     ab = _absence_line(p)
     if ab:
         lines.append(ab)
@@ -3420,6 +3740,27 @@ class Engine:
             self._fx = (time.time(), df)
         return df
 
+    def _calendar_extra(self) -> pd.DataFrame:
+        """Calendrier complémentaire (football-data.org) : les matchs que le résumé du matin peut trouver même s'ils
+        manquent dans fixtures.csv. Gardé 15 minutes (une demande par championnat)."""
+        ts, df = getattr(self, "_cal", (0.0, None))
+        if df is not None and time.time() - ts < 900:
+            return df
+        rows = []
+        if self.k_fd:
+            for lg in config.LEAGUES:
+                teams = self.teams.get(lg, [])
+                if not teams:
+                    continue
+                for m in sources.fetch_fd_org(lg, self.k_fd, days=4):
+                    h, a = names.match_team(m["home"], teams), names.match_team(m["away"], teams)
+                    if h and a:
+                        rows.append({"league": lg, "home": h, "away": a, "kickoff": m["kickoff"], "referee": float("nan"),
+                                     "source_odds": "aucune cote"})
+        df = pd.DataFrame(rows, columns=["league", "home", "away", "kickoff", "referee", "source_odds"])
+        self._cal = (time.time(), df)
+        return df
+
     def upcoming(self, horizon_hours: float | None = None) -> pd.DataFrame:
         return sources.upcoming_matches(self.teams, now=self.now_fn(), horizon_hours=horizon_hours,
                                         odds_api_key=self.k_odds, fd_token=self.k_fd, fixtures=self.fixtures())
@@ -3572,8 +3913,16 @@ class Engine:
                               "Vérifie l'orthographe (ex. <code>/vs PSG - Marseille</code>).")
         lg, h, a = found[0]
         match, note = None, ""
-        fx = self.fixtures()
-        if fx is not None and len(fx):
+        for src in ("fixtures", "extra"):               # fixtures.csv d'abord, puis le calendrier football-data.org
+            if match is not None:
+                break
+            try:
+                fx = self.fixtures() if src == "fixtures" else self._calendar_extra()
+            except Exception as exc:
+                log.warning("Calendrier (%s) : %s", src, exc)
+                continue
+            if fx is None or not len(fx):
+                continue
             sel = fx[(fx["league"] == lg) & (fx["home"] == h) & (fx["away"] == a)]
             if not len(sel):
                 rev = fx[(fx["league"] == lg) & (fx["home"] == a) & (fx["away"] == h)]
@@ -3628,10 +3977,14 @@ class Engine:
                                         ref if (ref is not None and ref == ref) else None, self.k_tavily, self.k_groq)
             except Exception as exc:
                 log.warning("Recherche web (manuel) : %s", exc)
+        info, impact = self._enrich(info, match)
+        cands = prematch.adjust_for_absences(cands, impact)
         fam = FAMILIES.get(only)
         best = prematch.best_pick(cands, info, families=fam)
         if best is None:
             best = prematch.fallback_pick(cands, fam)
+        else:
+            best = self._ai_review(best, cands, info, [], match, families=fam)
         if best is None:
             return "Je ne trouve aucun marché exploitable pour ce match."
         lines = [fmt.fmt_short(best, with_league=True)]
@@ -3914,6 +4267,62 @@ class Engine:
         self._lin_cache[m["key"]] = (time.time(), info)
         return info
 
+    def _enrich(self, info: dict | None, m: dict):
+        """Vérifie chaque joueur cité contre l'effectif officiel et calcule le poids des absences. -> (info, impact)."""
+        if info:
+            try:
+                teams = self.teams.get(m["league"], [])
+                squads = sources.fetch_squads(m["league"], self.k_fd, teams)
+                scorers = sources.fetch_scorers(m["league"], self.k_fd, teams)
+                info = research.verify_players(info, squads, m["home"], m["away"], scorers)
+            except Exception as exc:
+                log.warning("Vérification des joueurs : %s", exc)
+        return info, research.absence_impact(info)
+
+    def _review_context(self, chosen: dict, cands: list[dict], info: dict | None, moves: list, g: dict,
+                        families: set | None) -> dict:
+        league, home, away = g["league"], g["home"], g["away"]
+        teams = self.teams.get(league, [])
+        ctx = {"match": f"{home} (domicile) contre {away} (extérieur)", "championnat": league,
+               "pari_retenu": {"code": chosen["code"], "label": chosen["label"], "prob_pct": round(100 * chosen["prob"]),
+                               "cote": round(chosen["odds"], 2) if chosen.get("has_odds") and chosen.get("odds") else None,
+                               "cote_minimale": chosen.get("min_odds"), "niveau": chosen.get("tier")},
+               "options": prematch.review_options(cands, info, chosen, families=families)}
+        ab = {}
+        for side, nm in (("home", "domicile"), ("away", "exterieur")):
+            ab[nm] = [{"nom": x["name"], "poste": x.get("pos"), "importance": x.get("importance"), "raison": x.get("reason")}
+                      for x in ((info or {}).get("absent_players") or {}).get(side, [])]
+        ctx["absences_verifiees"] = ab
+        ctx["compositions"] = (info or {}).get("status", "inconnue")
+        try:
+            st = sources.fetch_standings(league, self.k_fd, teams)
+            ctx["classement"] = {nm: f"{st[t]['pos']}e sur {st[t].get('total', '?')}, {st[t]['pts']} pts"
+                                 for nm, t in (("domicile", home), ("exterieur", away)) if t in st}
+        except Exception:
+            pass
+        fm = {nm: prematch.form_of(self.history, t) for nm, t in (("domicile", home), ("exterieur", away))}
+        ctx["forme_5_matchs"] = {k: v["seq"] for k, v in fm.items() if v}
+        ctx["mouvement_cotes"] = [{"marche": mv["code"], "variation_points": round(100 * mv["dp"], 1)} for mv in (moves or [])][:4]
+        return ctx
+
+    def _ai_review(self, chosen: dict | None, cands: list[dict], info: dict | None, moves: list, g: dict,
+                   keep_code: str | None = None, families: set | None = None) -> dict | None:
+        """Relecture finale par l'IA : elle peut garder le pari ou changer pour une autre option chiffrée de la liste.
+        Toute erreur (clé absente, réponse invalide, quota) laisse le choix du calcul inchangé."""
+        if not (config.AI_REVIEW and self.k_groq and chosen and cands):
+            return chosen
+        try:
+            rv = research.review_pick(self._review_context(chosen, cands, info, moves, g, families), self.k_groq)
+        except Exception as exc:
+            log.warning("Relecture IA : %s", exc)
+            return chosen
+        if rv and rv["action"] == "switch" and rv["code"] != chosen["code"] and rv["confidence"] >= config.AI_MIN_CONFIDENCE:
+            alt = prematch.pick_from_candidate(cands, rv["code"], info, keep_code)
+            if alt:
+                alt["ai_switched"], alt["ai_note"] = True, rv["reason"]
+                return alt
+        return chosen
+
     def _prepare(self, g: dict, now, commit: bool = True) -> dict:
         """Données fraîches d'un match : cotes du moment, candidats recalculés, relevé de cotes, mouvement du marché."""
         m = self._match_dict(g)
@@ -3966,10 +4375,13 @@ class Engine:
         keep = str(row.get("code"))
         prep = self._prepare(g, now, commit)
         info = self._lineups(prep["m"])
+        info, impact = self._enrich(info, prep["m"])
+        cands = prematch.adjust_for_absences(prep["cands"], impact)
         chosen, stale = None, not prep["fresh"]
-        if prep["fresh"] and prep["cands"]:
-            bonus = prematch.movement_bonus(prep["moves"], prep["cands"])
-            chosen = prematch.best_pick(prep["cands"], info, keep_code=keep, bonus=bonus)
+        if prep["fresh"] and cands:
+            bonus = prematch.movement_bonus(prep["moves"], cands)
+            chosen = prematch.best_pick(cands, info, keep_code=keep, bonus=bonus)
+            chosen = self._ai_review(chosen, cands, info, prep["moves"], g, keep_code=keep)
         if chosen is None:                                  # pas de cotes fraîches (ou rien ne passe) : on garde le choix du matin
             chosen = self._pick_from_row(row, g, info)
             if prep["fresh"]:
@@ -4033,7 +4445,8 @@ class Engine:
             for leg in combo["legs"]:
                 if leg["match_key"] in researched:
                     continue
-                info = self._lineups({"key": leg["match_key"], "home": leg["home"], "away": leg["away"], "league": leg["league"]})
+                mm = {"key": leg["match_key"], "home": leg["home"], "away": leg["away"], "league": leg["league"]}
+                info, _imp = self._enrich(self._lineups(mm), mm)
                 researched[leg["match_key"]] = info
                 if info and info.get("key_absence"):
                     excluded.add(leg["match_key"])
