@@ -77,6 +77,23 @@ def total_over_prob(mu, alpha, line: float):
     return float(out) if out.ndim == 0 else out
 
 
+def implied_total_mean(lines: dict, alpha: float):
+    """Moyenne attendue (corners, cartons, fautes, tirs cadrés) que reproduisent les cotes d'un bookmaker.
+
+    lines : {ligne: (cote_plus, cote_moins)}. La marge est retirée ligne par ligne (méthode proportionnelle),
+    puis on cherche la moyenne dont les probabilités « plus de » collent le mieux à toutes les lignes."""
+    from scipy.optimize import minimize_scalar
+    pts = [(float(l), (1.0 / o) / ((1.0 / o) + (1.0 / u))) for l, (o, u) in lines.items()
+           if o and u and o > 1.0 and u > 1.0]
+    if not pts:
+        return None
+
+    def sse(mu):
+        return sum((float(total_over_prob(mu, alpha, l)) - p) ** 2 for l, p in pts)
+
+    return float(minimize_scalar(sse, bounds=(0.5, 60.0), method="bounded").x)
+
+
 def fair_odds(p: float) -> float:
     return 1.0 / p
 
@@ -201,12 +218,13 @@ import json
 from pathlib import Path
 
 RHO = -0.10   # corrélation des scores faibles (Dixon-Coles), réglée sur ~7 000 matchs réels
-STATS = ("corners", "sot", "cards")
-STAT_LABELS = {"corners": "Corners", "sot": "Tirs cadrés", "cards": "Cartons"}
+STATS = ("corners", "sot", "cards", "fouls")
+STAT_LABELS = {"corners": "Corners", "sot": "Tirs cadrés", "cards": "Cartons", "fouls": "Fautes"}
 STAT_LINES = {
     "corners": [7.5, 8.5, 9.5, 10.5, 11.5, 12.5],
     "sot": [5.5, 6.5, 7.5, 8.5, 9.5, 10.5],
     "cards": [2.5, 3.5, 4.5, 5.5, 6.5],
+    "fouls": [20.5, 21.5, 22.5, 23.5, 24.5, 25.5, 26.5, 27.5],
 }
 GOAL_LINES = [0.5, 1.5, 2.5, 3.5, 4.5]
 AH_LINES = [-2.0, -1.5, -1.25, -1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
@@ -230,7 +248,7 @@ _SOURCES['config'] = r'''"""Réglages du bot. Les clés secrètes viennent UNIQU
 import os
 
 # --- Championnats suivis (noms de botfoot.data.ALL_LEAGUES) : corners, cartons et tirs cadrés y sont complets.
-LEAGUES = ["La Liga", "Ligue 1", "Bundesliga", "Serie A", "Premier League"]
+LEAGUES = ["La Liga", "Ligue 1", "Bundesliga", "Serie A", "Premier League", "Championship"]
 SPORT_KEYS = {  # The Odds API
     "La Liga": "soccer_spain_la_liga", "Ligue 1": "soccer_france_ligue_one", "Bundesliga": "soccer_germany_bundesliga",
     "Serie A": "soccer_italy_serie_a", "Premier League": "soccer_epl",
@@ -290,8 +308,19 @@ PREMATCH_TAVILY_PER_DAY = 22  # recherches Tavily par jour pour les compositions
 KEEP_MARGIN = 0.3             # le marché du matin est gardé s'il reste aussi bon (même niveau, score à moins de 0,3 du meilleur)
 LINEUP_CACHE_MIN = 20         # une recherche de compositions reste valable 20 min
 STANDINGS_TTL = 6 * 3600
-CORNERS_PRIORITY = True       # spécialité du bot : un bon pari corners passe avant les autres marchés (sauf un « Fort »)
-CORNERS_BONUS = 6.0           # bonus de score d'un pari corners (un « Moyen » vaut environ 5,6 ; un « Fort » dépasse 10)
+FAMILY_BONUS = {}             # bonus de score par famille de marché : vide = aucun passe-droit, chaque marché gagne sa place sur ses chiffres
+SPECIALTY_FAMILIES = ("corners", "cards", "fouls")   # marchés de spécialité : toujours présentés à la relecture IA
+# --- Niveau moyen (corners, cartons, fautes...) : un championnat change de niveau d'une saison à l'autre
+LEVEL_FIX = {"fouls": True}   # marchés dont le niveau est recalé quand la dérive est établie (mesuré : l'erreur des fautes baisse de 4 % en Premier League 2026-27)
+LEVEL_WINDOW_DAYS = 120       # fenêtre de mesure : un modèle ajusté AVANT la fenêtre prédit ses matchs, on compare au réel
+LEVEL_Z_MIN = 2.0             # le recalage ne s'applique que si la dérive est statistiquement établie (sinon il ajouterait du bruit)
+DRIFT_Z = 2.5                 # dérive signalée (/statut, notes) dès ce seuil ; non corrigée : les paris automatiques du marché sont ignorés
+# --- Commande /cote (cotes saisies sur le bookmaker)
+COTE_MIN_EV = 0.05            # valeur minimale d'une ligne (marges de ces marchés : 8 à 10 %)
+COTE_STRONG_EV = 0.10
+COTE_MIN_PROB = 0.45          # pas de pari à longue cote
+COTE_MIN_GAP = {"corners": 1.0, "sot": 0.9, "cards": 0.7, "fouls": 2.0}   # écart minimal entre la moyenne du modèle et celle déduite des cotes
+COTE_STAKE_CAP = {"Fort": 0.01, "Moyen": 0.005}   # marchés pas encore prouvés face au bookmaker : mises plafonnées bas
 SQUADS_TTL = 24 * 3600        # effectifs officiels (football-data.org) gardés 24 h
 SCORERS_TTL = 12 * 3600       # meilleurs buteurs gardés 12 h
 KEY_PLAYER_IMPORTANCE = 0.6   # un absent d'importance >= 0,6 (gardien, meilleur buteur...) compte comme « absence majeure »
@@ -473,7 +502,7 @@ ODDS_AH = [
 
 STANDARD_COLUMNS = [
     "date", "league", "home", "away", "hg", "ag",
-    "hshots", "ashots", "hsot", "asot", "hcorn", "acorn", "hcards", "acards",
+    "hshots", "ashots", "hsot", "asot", "hcorn", "acorn", "hcards", "acards", "hfoul", "afoul",
     "referee", "odds_h", "odds_d", "odds_a", "odds_o25", "odds_u25", "ah_line", "ah_h", "ah_a",
     "ps_h", "ps_d", "ps_a", "b365_h", "b365_d", "b365_a", "max_h", "max_d", "max_a",
 ]
@@ -565,6 +594,8 @@ def parse_csv(source, league: str) -> pd.DataFrame:
     # Cartons = jaunes + rouges (un rouge compte pour 1). NaN si les jaunes manquent.
     out["hcards"] = _num(raw, "HY") + _num(raw, "HR").fillna(0)
     out["acards"] = _num(raw, "AY") + _num(raw, "AR").fillna(0)
+    out["hfoul"] = _num(raw, "HF")      # fautes commises
+    out["afoul"] = _num(raw, "AF")
     if "Referee" in raw.columns:
         ref = raw["Referee"].astype(str).str.strip()
         out["referee"] = ref.where(~ref.isin(["", "nan", "None"]), np.nan)
@@ -685,6 +716,9 @@ class StatModel:
     rho: float = 0.0            # correction Dixon-Coles (buts uniquement)
     ref_factors: dict = field(default_factory=dict)
     n_train: int = 0
+    level: float = 1.0          # facteur de recalage du niveau moyen (1 = aucun)
+    level_z: float = 0.0        # dérive mesurée récemment, en écarts-types (voir estimate_level)
+    level_ratio: float = 1.0    # réel / prédit sur la fenêtre récente
 
     def rates(self, home: str, away: str) -> tuple[float, float]:
         """Moyennes attendues (domicile, extérieur). Équipe inconnue = moyenne du championnat."""
@@ -701,7 +735,7 @@ class StatModel:
 
     def total_mean(self, home: str, away: str, referee=None) -> float:
         lh, la = self.rates(home, away)
-        return (lh + la) * self.ref_factor(referee)
+        return (lh + la) * self.ref_factor(referee) * self.level
 
 
 def fit_stat_model(matches: pd.DataFrame, home_col: str, away_col: str, ref_date, name: str,
@@ -802,6 +836,32 @@ def fit_stat_model(matches: pd.DataFrame, home_col: str, away_col: str, ref_date
         defence={t: float(d[i]) for t, i in idx.items()},
         alpha=alpha, rho=rho, ref_factors=factors, n_train=len(m),
     )
+
+
+def estimate_level(matches: pd.DataFrame, home_col: str, away_col: str, ref_date, name: str, window_days: int = 120,
+                   z_min: float = 2.0, lo: float = 0.8, hi: float = 1.25, **fit_kw):
+    """Dérive du niveau moyen d'un marché. Un modèle ajusté AVANT la fenêtre prédit les matchs de la fenêtre ;
+    on compare le total réel au total prédit. Renvoie (facteur, z, ratio, n).
+
+    Le facteur vaut 1 tant que la dérive n'est pas statistiquement établie (|z| < z_min) : corriger du bruit dégraderait
+    le modèle (mesuré sur 6 championnats). Exemple réel : les fautes de Premier League sont passées de 21,6 à 23,4 par
+    match en 2026-27, et le modèle restait sur l'ancien niveau."""
+    ref_date = pd.Timestamp(ref_date)
+    cut = ref_date - pd.Timedelta(days=window_days)
+    old = fit_stat_model(matches, home_col, away_col, cut, name, **fit_kw)
+    if old is None:
+        return 1.0, 0.0, 1.0, 0
+    w = matches[(matches["date"] >= cut) & (matches["date"] < ref_date)].dropna(subset=[home_col, away_col])
+    if len(w) < 40:
+        return 1.0, 0.0, 1.0, len(w)
+    use_ref = bool(fit_kw.get("use_referee", False))
+    y = (w[home_col] + w[away_col]).to_numpy(dtype=float)
+    pred = np.array([old.total_mean(r.home, r.away, r.referee if use_ref else None) for r in w.itertuples()])
+    ratio = float(y.sum() / max(pred.sum(), 1e-9))
+    se = (y.std() / max(y.mean(), 1e-9)) / np.sqrt(len(y))
+    z = (ratio - 1.0) / max(float(se), 1e-9)
+    factor = float(np.clip(ratio, lo, hi)) if abs(z) >= z_min else 1.0
+    return factor, float(z), ratio, len(w)
 '''
 
 # ======== botfoot/backtest.py ========
@@ -816,24 +876,26 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from . import markets, model
+from . import config, markets, model
 
 STAT_SPECS = {
     "corners": ("hcorn", "acorn"),
     "sot": ("hsot", "asot"),
     "cards": ("hcards", "acards"),
+    "fouls": ("hfoul", "afoul"),
 }
-DEFAULT_LINES = {"corners": [8.5, 9.5, 10.5, 11.5], "sot": [6.5, 7.5, 8.5, 9.5], "cards": [3.5, 4.5, 5.5]}
-STAT_LABELS = {"corners": "Corners", "sot": "Tirs cadrés", "cards": "Cartons"}
+DEFAULT_LINES = {"corners": [8.5, 9.5, 10.5, 11.5], "sot": [6.5, 7.5, 8.5, 9.5], "cards": [3.5, 4.5, 5.5],
+                 "fouls": [21.5, 23.5, 25.5]}
+STAT_LABELS = {"corners": "Corners", "sot": "Tirs cadrés", "cards": "Cartons", "fouls": "Fautes"}
 
 
 # --------------------------------------------------------------------------- prédictions
 # Plus la statistique est difficile à prévoir, plus on « tire » les équipes vers la moyenne.
 # Valeurs de départ : à régler avec le backtest sur les vraies données.
-REG_BY_STAT = {"goals": 2.0, "corners": 8.0, "sot": 8.0, "cards": 20.0}
+REG_BY_STAT = {"goals": 2.0, "corners": 8.0, "sot": 8.0, "cards": 20.0, "fouls": 12.0}
 
 
-def _fit_all(lg: pd.DataFrame, ref_date, half_life_days, max_days, reg_by_stat):
+def _fit_all(lg: pd.DataFrame, ref_date, half_life_days, max_days, reg_by_stat, drift: bool = False):
     kw = dict(half_life_days=half_life_days, max_days=max_days)
     goals = model.fit_stat_model(lg, "hg", "ag", ref_date, "goals", dixon_coles=True,
                                  reg=reg_by_stat["goals"], **kw)
@@ -841,8 +903,16 @@ def _fit_all(lg: pd.DataFrame, ref_date, half_life_days, max_days, reg_by_stat):
         return None
     models = {"goals": goals}
     for stat, (hc, ac) in STAT_SPECS.items():
-        models[stat] = model.fit_stat_model(lg, hc, ac, ref_date, stat, reg=reg_by_stat[stat],
-                                            use_referee=(stat == "cards"), **kw)
+        use_ref = stat in ("cards", "fouls")
+        m = model.fit_stat_model(lg, hc, ac, ref_date, stat, reg=reg_by_stat[stat], use_referee=use_ref, **kw)
+        models[stat] = m
+        if m is not None and (drift or config.LEVEL_FIX.get(stat)):
+            f, z, ratio, _n = model.estimate_level(lg, hc, ac, ref_date, stat, window_days=config.LEVEL_WINDOW_DAYS,
+                                                   z_min=config.LEVEL_Z_MIN, reg=reg_by_stat[stat],
+                                                   use_referee=use_ref, **kw)
+            m.level_z, m.level_ratio = z, ratio
+            if config.LEVEL_FIX.get(stat):
+                m.level = f
     return models
 
 
@@ -1148,7 +1218,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from . import backtest, implied, markets, params
+from . import backtest, config, implied, markets, params
 
 
 def _fair(p: float) -> float | None:
@@ -1181,8 +1251,22 @@ class MatchPredictor:
             else:
                 as_of = lg["date"].max() + pd.Timedelta(days=1)
                 self._models[league] = backtest._fit_all(lg, as_of, self.half_life_days, self.max_days,
-                                                         backtest.REG_BY_STAT)
+                                                         backtest.REG_BY_STAT, drift=True)
         return self._models[league]
+
+    def level_drift(self) -> dict:
+        """Dérive du niveau moyen de chaque marché : {(championnat, marché): {"ratio", "z", "applied"}} pour les dérives
+        statistiquement établies (|z| >= DRIFT_Z). `applied` : le modèle recale déjà son niveau (LEVEL_FIX)."""
+        out = {}
+        for lg in self.leagues():
+            models = self._league_models(lg)
+            if not models:
+                continue
+            for stat in params.STATS:
+                m = models.get(stat)
+                if m is not None and abs(m.level_z) >= config.DRIFT_Z:
+                    out[(lg, stat)] = {"ratio": float(m.level_ratio), "z": float(m.level_z), "applied": m.level != 1.0}
+        return out
 
     # ------------------------------------------------------------------ prédiction
     def predict(self, league: str, home: str, away: str, odds_1x2=None, odds_ou=None,
@@ -1243,7 +1327,7 @@ class MatchPredictor:
             mdl = models.get(stat)
             if mdl is None:
                 continue
-            mu0 = mdl.total_mean(home, away, referee if stat == "cards" else None)
+            mu0 = mdl.total_mean(home, away, referee if stat in ("cards", "fouls") else None)
             alpha = mdl.alpha
             entry = s2.get(stat, {})
             key = "with_market" if source == "marché" else "no_market"
@@ -1288,10 +1372,10 @@ import pandas as pd
 
 from . import config, markets, params
 
-FAMILY_WEIGHT = {"result": 1.0, "dc": 1.0, "goals": 1.0, "ah": 1.0, "btts": 0.92, "corners": 0.88, "sot": 0.85,
-                 "cards": 0.85}
-STAT_PREFIX = {"corners": "C", "sot": "S", "cards": "K"}
-OVER_PHRASE = {"corners": "corners", "sot": "tirs cadrés", "cards": "cartons"}
+FAMILY_WEIGHT = {"result": 1.0, "dc": 1.0, "goals": 1.0, "ah": 1.0, "btts": 0.92, "fouls": 0.90, "cards": 0.87,
+                 "sot": 0.86, "corners": 0.84}   # marchés de spécialité classés selon le skill mesuré au backtest (fautes > cartons > tirs > corners)
+STAT_PREFIX = {"corners": "C", "sot": "S", "cards": "K", "fouls": "F"}
+OVER_PHRASE = {"corners": "corners", "sot": "tirs cadrés", "cards": "cartons", "fouls": "fautes"}
 ODDS_CAP_VS_AVG = 1.08      # la « cote retenue » ne dépasse jamais la cote moyenne du marché x 1,08 (anti cote périmée)
 TIER_ORDER = ["Observation", "Moyen", "Fort"]
 
@@ -1334,7 +1418,7 @@ def label(code: str, home: str, away: str) -> str:
         return f"{away} handicap {fmt_line(-line)}"
     kind, rest = code.split("_", 1)
     ou, ln = ("Plus de" if rest[0] == "O" else "Moins de"), float(rest[1:])
-    noun = {"G": "buts", "C": "corners", "S": "tirs cadrés", "K": "cartons"}[kind]
+    noun = {"G": "buts", "C": "corners", "S": "tirs cadrés", "K": "cartons", "F": "fautes"}[kind]
     return f"{ou} {num(ln)} {noun}"
 
 
@@ -1347,7 +1431,7 @@ def family_of(code: str) -> str:
         return "btts"
     if code.startswith("AH_"):
         return "ah"
-    return {"G": "goals", "C": "corners", "S": "sot", "K": "cards"}[code[0]]
+    return {"G": "goals", "C": "corners", "S": "sot", "K": "cards", "F": "fouls"}[code[0]]
 
 
 # --------------------------------------------------------------------------------------------- candidats
@@ -1454,7 +1538,7 @@ def min_odds(c: dict) -> float | None:
 
 def _score(c: dict, tier: str) -> float:
     w = FAMILY_WEIGHT.get(c["family"], 0.85)
-    bonus = config.CORNERS_BONUS if (config.CORNERS_PRIORITY and c["family"] == "corners") else 0.0   # spécialité du bot
+    bonus = config.FAMILY_BONUS.get(c["family"], 0.0)
     if tier in ("Fort", "Moyen"):
         return 10 * (tier == "Fort") + 5 * (tier == "Moyen") + (c["ev"] or 0) * 10 + c["prob"] + bonus
     # préfère les cotes justes proches de 1,45 et les marchés à faible marge (cote publique connue) aux marchés sans cote
@@ -1603,7 +1687,7 @@ def settle(code: str, res: dict) -> tuple[float, float] | None:
     if kind == "G":
         total = hg + ag
     else:
-        a, b = {"C": ("hcorn", "acorn"), "S": ("hsot", "asot"), "K": ("hcards", "acards")}[kind]
+        a, b = {"C": ("hcorn", "acorn"), "S": ("hsot", "asot"), "K": ("hcards", "acards"), "F": ("hfoul", "afoul")}[kind]
         x, y = v(a), v(b)
         if x is None or y is None:
             return None
@@ -1639,6 +1723,24 @@ def clv_percent(code: str, odds_taken: float | None, closing_1x2=None, closing_o
     except Exception:
         return None
     return round((odds_taken * float(p) - 1.0) * 100, 2)
+
+
+# --------------------------------------------------------------------------------------------- /cote
+def cote_tier(ev: float | None, gap: float, stat: str, drift_unfixed: bool = False) -> str:
+    """Niveau d'une ligne saisie avec /cote : il faut une valeur positive ET un écart de moyenne net avec le bookmaker
+    (la valeur seule peut venir du bruit du modèle). Niveau moyen en dérive non corrigé : on passe."""
+    if ev is None or drift_unfixed or abs(gap) < config.COTE_MIN_GAP.get(stat, 1.0) or ev < config.COTE_MIN_EV:
+        return "Passe"
+    return "Fort" if ev >= config.COTE_STRONG_EV else "Moyen"
+
+
+def cote_stake(prob: float, odds: float, tier: str) -> float:
+    """Mise indicative en % de la bankroll : Kelly au quart, plafonné bas (marchés pas encore prouvés face au bookmaker)."""
+    cap = config.COTE_STAKE_CAP.get(tier, 0.0)
+    if odds <= 1.0 or not cap:
+        return 0.0
+    f = (prob * odds - 1.0) / (odds - 1.0)
+    return round(min(max(f * config.KELLY_FRACTION, 0.0), cap) * 100, 2)
 '''
 
 # ======== botfoot/research.py ========
@@ -2486,6 +2588,9 @@ SNAP_COLUMNS = ["ts_utc", "match_key", "kickoff_utc", "source", "o_h", "o_d", "o
 SHEET_TITLE = "paris"
 SNAP_TITLE = "cotes"
 STATE_TITLE = "etat"
+BOOK_TITLE = "bookcotes"
+BOOK_COLUMNS = ["ts_utc", "bookmaker", "ligue", "domicile", "exterieur", "coup_envoi_utc", "marche", "ligne", "cote_plus",
+                "cote_moins", "mu_modele", "mu_book", "alpha", "p_plus", "statut", "total_reel"]
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
 
 
@@ -2524,6 +2629,7 @@ class MemoryStore:
         self._rows: list[dict] = []
         self._snaps: list[dict] = []
         self._state: dict[str, str] = {}
+        self._book: list[dict] = []
         self._lock = threading.Lock()
 
     def all(self) -> list[dict]:
@@ -2561,6 +2667,20 @@ class MemoryStore:
     def set_state(self, key: str, value) -> None:
         self._state[key] = str(value)
 
+    def add_book(self, rows: list[dict]) -> int:
+        """Cotes de bookmaker saisies avec /cote (une ligne par ligne de marché)."""
+        with self._lock:
+            self._book += [dict({c: "" for c in BOOK_COLUMNS}, **r) for r in rows]
+            return len(rows)
+
+    def get_book(self) -> list[dict]:
+        with self._lock:
+            return [dict(r, _row=i + 2) for i, r in enumerate(self._book)]
+
+    def update_book(self, row: int, fields: dict) -> None:
+        with self._lock:
+            self._book[row - 2].update(fields)
+
 
 class SheetsStore(MemoryStore):
     kind = "Google Sheets"
@@ -2583,6 +2703,7 @@ class SheetsStore(MemoryStore):
         self.ws = self._sheet(SHEET_TITLE, COLUMNS)
         self.sn = self._sheet(SNAP_TITLE, SNAP_COLUMNS)
         self.st = self._sheet(STATE_TITLE, ["cle", "valeur"])
+        self.bk = self._sheet(BOOK_TITLE, BOOK_COLUMNS)
 
     def _sheet(self, title, header):
         try:
@@ -2637,6 +2758,22 @@ class SheetsStore(MemoryStore):
                 self.st.update_cell(i + 1, 2, str(value))
                 return
         self.st.append_row([key, str(value)])
+
+    def add_book(self, rows: list[dict]) -> int:
+        if rows:
+            self.bk.append_rows([[r.get(c, "") for c in BOOK_COLUMNS] for r in rows], value_input_option="RAW")
+        return len(rows)
+
+    def get_book(self) -> list[dict]:
+        recs = self.bk.get_all_records(numericise_ignore=["all"])
+        return [dict(r, _row=i + 2) for i, r in enumerate(recs)]
+
+    def update_book(self, row: int, fields: dict) -> None:
+        import gspread
+        cells = [gspread.Cell(row, BOOK_COLUMNS.index(k) + 1, "" if v is None else v)
+                 for k, v in fields.items() if k in BOOK_COLUMNS]
+        if cells:
+            self.bk.update_cells(cells, value_input_option="RAW")
 
 
 def make_store():
@@ -2988,7 +3125,7 @@ def pick_from_candidate(cands: list[dict], code: str, info: dict | None = None, 
 
 def review_options(cands: list[dict], info: dict | None, current: dict, limit: int = 6,
                    families: set | None = None) -> list[dict]:
-    """Options chiffrées présentées à l'IA : les meilleurs marchés par score (au moins un marché corners s'il y en a)."""
+    """Options chiffrées présentées à l'IA : les meilleurs marchés par score (au moins un marché de spécialité s'il y en a)."""
     cands = [c for c in cands if not families or c["family"] in families]
     scored = []
     for c in cands:
@@ -3001,9 +3138,9 @@ def review_options(cands: list[dict], info: dict | None, current: dict, limit: i
         if c["code"] not in seen and len(chosen) < limit:
             seen.add(c["code"])
             chosen.append((c, t))
-    if config.CORNERS_PRIORITY and not any(c["family"] == "corners" for c, _ in chosen):
+    if not any(c["family"] in config.SPECIALTY_FAMILIES for c, _ in chosen):
         for _sc, c, t in scored:
-            if c["family"] == "corners":
+            if c["family"] in config.SPECIALTY_FAMILIES:
                 chosen[-1:] = [(c, t)]
                 seen.add(c["code"])
                 break
@@ -3122,7 +3259,7 @@ TZ = ZoneInfo(config.TIMEZONE)
 def E(x) -> str:
     return html.escape(str(x), quote=False)
 DAYS = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."]
-TIER_ICON = {"Fort": "🟢", "Moyen": "🟡", "Observation": "🔵"}
+TIER_ICON = {"Fort": "🟢", "Moyen": "🟡", "Observation": "🔵", "Passe": "⚪"}
 
 
 def pc(x: float) -> str:
@@ -3438,7 +3575,7 @@ def fmt_match(pred: dict, match: dict | None, only: str | None = None, note: str
             ln = float(match["ah_line"])
             out.append(f"Ligne du marché : {h} {picks.fmt_line(ln)} à {od(match.get('ah_h'))} / {a} à {od(match.get('ah_a'))}")
     for stat in params.STATS:
-        key = {"corners": "corners", "sot": "sot", "cards": "cards"}[stat]
+        key = {"corners": "corners", "sot": "sot", "cards": "cards", "fouls": "fouls"}[stat]
         if only not in (None, key) or stat not in pred["stats"]:
             continue
         d = pred["stats"][stat]
@@ -3490,14 +3627,75 @@ def fmt_bilan(s: dict) -> str:
     return "\n".join(lines)
 
 
+STAT_NOUN = {"corners": "corners", "sot": "tirs cadrés", "cards": "cartons", "fouls": "fautes"}
+
+
+def _dec(x: float, nd: int = 1, sign: bool = False) -> str:
+    return f"{x:{'+' if sign else ''}.{nd}f}".replace(".", ",")
+
+
+def fmt_cote(i: dict) -> str:
+    """Comparaison d'un bookmaker avec le modèle pour un marché (commande /cote)."""
+    noun = STAT_NOUN[i["stat"]]
+    head = f"🧾 <b>{E(i['home'])} – {E(i['away'])}</b> · {E(i['league'])}"
+    if i.get("kickoff") is not None:
+        head += f" · {ko_local(i['kickoff'])}"
+    out = [head, f"{E(params.STAT_LABELS[i['stat']])} · {E(i['book'])}",
+           f"Moyenne attendue : modèle <b>{_dec(i['mu'])}</b> · bookmaker <b>{_dec(i['mu_book'])}</b> "
+           f"(écart {_dec(i['gap'], 1, True)}) · marge {i['margin'] * 100:.0f} %"]
+    rows = [f"{picks.num(r['line'])} · Plus @{od(r['o'])} {pc(r['p'])} ({r['ev_o'] * 100:+.0f} %) · "
+            f"Moins @{od(r['u'])} {pc(1 - r['p'])} ({r['ev_u'] * 100:+.0f} %)" for r in i["rows"]]
+    out.append("<b>Chances de gain (valeur)</b>\n" + "\n".join(rows))
+    b = i.get("best")
+    if i["tier"] in ("Fort", "Moyen") and b:
+        out.append(f"{TIER_ICON[i['tier']]} <b>{E(i['tier'].upper())}</b> ➜ <b>{E(b['side'])} {picks.num(b['line'])} {noun}</b> à {od(b['odds'])}\n"
+                   f"Chances de gain {pc(b['prob'])} · valeur {b['ev'] * 100:+.0f} % · "
+                   f"mise indicative {str(i['stake']).replace('.', ',')} % de la bankroll")
+    else:
+        out.append(f"⚪ <b>Passe</b> : {E(i['reason'])}")
+    out += [f"⚠️ {E(w)}" for w in i.get("warnings", [])]
+    out.append("💾 Enregistré : après le match, /mesure compare le modèle à ce bookmaker.")
+    return "\n\n".join(out)
+
+
+def fmt_mesure(s: dict) -> str:
+    """Bilan des cotes saisies avec /cote : le modèle prédit-il le total réel mieux que le bookmaker ?"""
+    head = "📏 <b>Mesure face aux bookmakers</b>"
+    if not s["by_stat"]:
+        return (head + f"\nAucun match réglé pour l'instant ({s['n_open']} ligne(s) en attente). "
+                "Saisis des cotes avec /cote avant les matchs : les résultats sont récupérés tout seuls ensuite.")
+    out = [head, f"Matchs mesurés : {s['n_matches']} · lignes en attente : {s['n_open']}"]
+    for st, d in s["by_stat"].items():
+        mm, mb = d["mae_model"], d["mae_book"]
+        if d["n"] < 30:
+            verdict = "trop tôt (30 matchs minimum pour conclure)"
+        elif mm < mb * 0.99:
+            verdict = "le modèle fait mieux que le bookmaker ✅"
+        elif mb < mm * 0.99:
+            verdict = "le bookmaker fait mieux que le modèle ❌"
+        else:
+            verdict = "à égalité"
+        line = (f"<b>{E(params.STAT_LABELS[st])}</b> : {d['n']} match(s) · erreur moyenne du total : "
+                f"modèle {_dec(mm, 2)}, bookmaker {_dec(mb, 2)} → {verdict}")
+        if d["n_bets"]:
+            line += (f"\n   Lignes à valeur ≥ {config.COTE_MIN_EV * 100:.0f} % : {d['n_bets']} · réussite {pc(d['hit'])} · "
+                     f"ROI simulé {_dec(d['roi'] * 100, 1, True)} %")
+        out.append(line)
+    out.append("ℹ️ L'erreur du total est le vrai juge : si le modèle se trompe moins que le bookmaker, de façon stable, l'avantage est réel.")
+    return "\n".join(out)
+
+
 HELP = (
     "👋 <b>Bot Pronos Foot</b>\n"
-    "Championnats : La Liga, Ligue 1, Bundesliga, Serie A, Premier League.\n\n"
+    "Championnats : La Liga, Ligue 1, Bundesliga, Serie A, Premier League, Championship.\n\n"
     "<b>Automatique</b> : le matin un résumé ; puis le pronostic de chaque match arrive 1 h avant le coup d'envoi "
     "(match, jour, heure, marché, cote, chances de gain). Le combiné arrive 1 h avant le premier match de son créneau.\n\n"
     "<b>Commandes</b>\n"
     "/vs Équipe1 - Équipe2 — le meilleur marché du match, en un message court (calcul + recherche web)\n"
-    "/corners · /cartons · /tirs · /handicap · /buts Équipe1 - Équipe2 — pareil, dans cette catégorie\n"
+    "/corners · /cartons · /fautes · /tirs · /handicap · /buts Équipe1 - Équipe2 — pareil, dans cette catégorie\n"
+    "/cote Équipe1 - Équipe2 fautes 22.5 1.62 2.1 23.5 1.85 1.85 — compare le modèle aux cotes de ton bookmaker "
+    "(corners, cartons, fautes, tirs : ligne, cote plus, cote moins)\n"
+    "/mesure — le modèle bat-il le bookmaker ? bilan des cotes saisies avec /cote\n"
     "/detail Équipe1 - Équipe2 — tableau complet de tous les marchés\n"
     "/final Équipe1 - Équipe2 — ce que le bot regarde en arrière-plan : cotes, classement, forme, compositions, absences\n"
     "/run — analyse du jour complète tout de suite (/run force pour relancer) · /combine 3 (ou 4) — combiné immédiat\n"
@@ -3526,14 +3724,15 @@ import numpy as np
 import pandas as pd
 import requests
 
-from . import config, data, fmt, names, picks, prematch, research, sources, store as store_mod, tg, watch as watch_mod
+from . import config, data, fmt, markets, names, picks, prematch, research, sources, store as store_mod, tg, watch as watch_mod
 from .predict import MatchPredictor
 
 log = logging.getLogger(__name__)
 
 SEP = re.compile(r"\s+(?:-|–|—|vs\.?|v|contre|x)\s+", re.I)
-ONLY = {"vs": None, "corners": "corners", "cartons": "cards", "tirs": "sot", "handicap": "ah", "buts": "goals"}
-FAMILIES = {None: None, "corners": {"corners"}, "cards": {"cards"}, "sot": {"sot"}, "ah": {"ah"}, "goals": {"goals", "btts"}}
+ONLY = {"vs": None, "corners": "corners", "cartons": "cards", "fautes": "fouls", "tirs": "sot", "handicap": "ah", "buts": "goals"}
+FAMILIES = {None: None, "corners": {"corners"}, "cards": {"cards"}, "fouls": {"fouls"}, "sot": {"sot"}, "ah": {"ah"},
+            "goals": {"goals", "btts"}}
 SETTLE_DELAY = pd.Timedelta(hours=3)
 
 
@@ -3642,6 +3841,7 @@ class Engine:
         self._tav = {"day": "", "n": 0}
         self._plans: list | None = None             # combinés prévus (créneau, matchs), reconstruits 1 h avant
         self._lin_cache: dict = {}
+        self.drift: dict = {}                       # dérive du niveau moyen par (championnat, marché)
 
     @classmethod
     def from_env(cls):
@@ -3700,6 +3900,10 @@ class Engine:
                     pred._league_models(lg)
             self.history, self.predictor = hist, pred
             self.teams = {lg: pred.teams(lg) for lg in config.LEAGUES if (hist["league"] == lg).sum() >= 150}
+            try:
+                self.drift = pred.level_drift()
+            except Exception as exc:
+                log.warning("Dérive du niveau : %s", exc)
             self.loaded_at = time.time()
             self.error = ""
             self._set_phase("prêt")
@@ -3799,12 +4003,20 @@ class Engine:
                 log.warning("Match ignoré %s : %s", m["key"], exc)
                 continue
             m["_pred"] = pred
-            cs = picks.candidates_for_match(m, pred)
+            cs = self._drop_drifting(picks.candidates_for_match(m, pred))
             cands += cs
             ok += 1
+        bad = sorted(f"{fmt.STAT_NOUN[s]} {lg}" for (lg, s), v in self.drift.items() if not v["applied"])
+        if bad:
+            notes.append("Niveau moyen en dérive (non corrigé), paris automatiques ignorés : " + ", ".join(bad) + ".")
         if len(up) and not any(c["has_odds"] for c in cands):
             notes.append("Aucune cote de marché trouvée : analyse par le modèle d'équipes seul (moins précise).")
         return up, cands, ok, notes
+
+    def _drop_drifting(self, cands: list[dict]) -> list[dict]:
+        """Retire les paris d'un marché dont le niveau moyen dérive dans le championnat sans que le modèle l'ait corrigé."""
+        bad = {k for k, v in self.drift.items() if not v["applied"]}
+        return [c for c in cands if (c["league"], c["family"]) not in bad] if bad else cands
 
     # ------------------------------------------------------------------ analyse du jour
     def run_daily(self, n_legs: int | None = None, with_research: bool = True, combo_only: bool = False,
@@ -3819,7 +4031,7 @@ class Engine:
             log.warning("Relevé de cotes : %s", exc)
         now_local = self.now_fn().tz_convert(fmt.TZ).strftime("%d/%m %H:%M")
         if not ok:
-            self.send_fn(f"⚽ <b>Analyse du {now_local}</b>\nAucun match des 5 championnats dans les 72 prochaines heures "
+            self.send_fn(f"⚽ <b>Analyse du {now_local}</b>\nAucun match des championnats suivis dans les 72 prochaines heures "
                          "(ou calendrier indisponible).")
             return
         singles, exclude = [], set()
@@ -3909,7 +4121,7 @@ class Engine:
             return None, "", "Écris les deux équipes séparées par un tiret, par exemple : <code>/vs Arsenal - Chelsea</code>"
         found = self.resolve(*teams)
         if not found:
-            return None, "", ("Je n'ai pas reconnu ces deux équipes dans La Liga, Ligue 1, Bundesliga, Serie A ou Premier League. "
+            return None, "", ("Je n'ai pas reconnu ces deux équipes dans La Liga, Ligue 1, Bundesliga, Serie A, Premier League ou Championship. "
                               "Vérifie l'orthographe (ex. <code>/vs PSG - Marseille</code>).")
         lg, h, a = found[0]
         match, note = None, ""
@@ -3988,6 +4200,10 @@ class Engine:
         if best is None:
             return "Je ne trouve aucun marché exploitable pour ce match."
         lines = [fmt.fmt_short(best, with_league=True)]
+        dr = self.drift.get((match["league"], best.get("family")))
+        if dr:
+            lines.append(f"📈 Niveau moyen de ce marché en dérive ({dr['ratio'] - 1.0:+.0%}) : "
+                         + ("recalé par le bot." if dr["applied"] else "non corrigé, prudence."))
         if info is None and (self.k_tavily and self.k_groq):
             lines.append("ℹ️ Recherche web sans résultat : choix fondé sur le calcul seul.")
         elif not (self.k_tavily and self.k_groq):
@@ -4603,6 +4819,211 @@ class Engine:
         return fmt.fmt_context(block)
 
 
+    # ------------------------------------------------------------------ /cote : le modèle face aux cotes d'un bookmaker
+    STAT_WORDS = {"corner": "corners", "corners": "corners", "carton": "cards", "cartons": "cards", "card": "cards",
+                  "cards": "cards", "faute": "fouls", "fautes": "fouls", "foul": "fouls", "fouls": "fouls",
+                  "tir": "sot", "tirs": "sot", "sot": "sot"}
+    BOOKS = ("betpawa", "1xbet", "melbet", "bet365", "1win", "22bet", "premierbet", "mozzartbet")
+    STAT_COLS = {"corners": ("hcorn", "acorn"), "cards": ("hcards", "acards"), "fouls": ("hfoul", "afoul"), "sot": ("hsot", "asot")}
+    COTE_USAGE = ("Écris le match, le marché, puis les lignes (ligne, cote plus, cote moins), par exemple :\n"
+                  "<code>/cote Everton - Man City fautes 22.5 1.62 2.1 23.5 1.85 1.85 24.5 2.12 1.61 1xbet</code>\n"
+                  "Marchés : corners, cartons, fautes, tirs. Deux ou trois lignes suffisent. "
+                  "Bookmakers reconnus : betpawa, 1xbet, melbet, bet365, 1win, 22bet.")
+
+    @classmethod
+    def parse_cote(cls, arg: str):
+        """Lit « Everton - Man City fautes 22.5 1.62 2.1 23.5 1.85 1.85 1xbet ».
+        Renvoie (équipes, marché, {ligne: (cote plus, cote moins)}, bookmaker, erreur) ; erreur « usage » si rien n'est lisible."""
+        text = (arg or "").strip()
+        stat, book = None, "inconnu"
+        for w, s in cls.STAT_WORDS.items():
+            m = re.search(rf"\b{w}\b", text, flags=re.I)
+            if m:
+                stat, text = s, text[:m.start()] + " " + text[m.end():]
+                break
+        for b in cls.BOOKS:
+            m = re.search(rf"\b{b}\b", text, flags=re.I)
+            if m:
+                book, text = b, text[:m.start()] + " " + text[m.end():]
+                break
+        m = re.search(r"(?<!\S)\+?\d+[.,]5(?!\d)", text)
+        if not stat or not m:
+            return None, None, None, None, "usage"
+        teams_text, nums_text = re.sub(r"\s+", " ", text[:m.start()]).strip(), text[m.start():]
+        nums = [float(x.replace(",", ".")) for x in re.findall(r"\d+(?:[.,]\d+)?", nums_text)]
+        if len(nums) < 3 or len(nums) % 3:
+            return None, None, None, None, "Je lis les cotes par groupes de trois : ligne, cote « plus », cote « moins » (ex. 23.5 1.85 1.85)."
+        lines = {}
+        for i in range(0, len(nums), 3):
+            ln, o, u = nums[i:i + 3]
+            if round(ln * 2) % 2 == 0 or abs(ln * 2 - round(ln * 2)) > 1e-9 or not (1.01 < o < 60) or not (1.01 < u < 60):
+                return None, None, None, None, f"Ligne illisible : {ln:g} {o:g} {u:g}"
+            lines[ln] = (o, u)
+        return teams_text, stat, lines, book, None
+
+    def cmd_cote(self, arg: str) -> str:
+        """Le modèle face aux cotes saisies : moyenne attendue du bookmaker, valeur de chaque ligne, verdict. Tout est enregistré."""
+        teams_text, stat, lines, book, err = self.parse_cote(arg)
+        if err == "usage":
+            return self.COTE_USAGE
+        if err:
+            return fmt.E(err)
+        match, note, merr = self._find_match(teams_text)
+        if merr:
+            return merr
+        try:
+            pred = self.predict_match(match)
+        except Exception as exc:
+            return f"Analyse impossible pour ce match : {fmt.E(str(exc))}"
+        d = pred["stats"].get(stat)
+        if not d:
+            return "Je n'ai pas assez de données pour ce marché dans ce championnat."
+        mu, alpha = d["mean"], d["alpha"]
+        mu_b = markets.implied_total_mean(lines, alpha)
+        if mu_b is None:
+            return "Je n'arrive pas à lire ces cotes."
+        gap = mu - mu_b
+        margin = float(np.mean([1.0 / o + 1.0 / u - 1.0 for o, u in lines.values()]))
+        rows, cands = [], []
+        for ln, (o, u) in sorted(lines.items()):
+            p = float(markets.total_over_prob(mu, alpha, ln))
+            rows.append({"line": ln, "o": o, "u": u, "p": p, "ev_o": p * o - 1.0, "ev_u": (1.0 - p) * u - 1.0})
+            for side, pp, odds in (("Plus", p, o), ("Moins", 1.0 - p, u)):
+                if pp >= config.COTE_MIN_PROB:
+                    cands.append({"side": side, "line": ln, "prob": pp, "odds": odds, "ev": pp * odds - 1.0})
+        drift = self.drift.get((match["league"], stat))
+        unfixed = bool(drift and not drift["applied"])
+        best = max(cands, key=lambda c: c["ev"]) if cands else None
+        tier = picks.cote_tier(best["ev"] if best else None, gap, stat, unfixed)
+        reason, warnings = "", []
+        if tier == "Passe":
+            min_gap = config.COTE_MIN_GAP.get(stat, 1.0)
+            if unfixed:
+                reason = "le niveau moyen de ce marché dérive dans ce championnat sans être corrigé : le modèle n'est pas fiable ici."
+            elif best is None:
+                reason = f"aucune ligne n'offre au moins {config.COTE_MIN_PROB * 100:.0f} % de chances de gain."
+            elif abs(gap) < min_gap:
+                reason = (f"l'écart de moyenne ({fmt._dec(abs(gap))}) est sous le minimum de {fmt._dec(min_gap)} : "
+                          "le bookmaker ne se trompe pas assez pour qu'on le batte.")
+            else:
+                reason = f"aucune ligne n'atteint {config.COTE_MIN_EV * 100:.0f} % de valeur."
+        if drift:
+            warnings.append(f"Niveau moyen {fmt.STAT_NOUN[stat]} en {match['league']} : {drift['ratio'] - 1.0:+.0%} sur "
+                            f"{config.LEVEL_WINDOW_DAYS // 30} mois ({'recalé par le bot' if drift['applied'] else 'non corrigé'}).")
+        ko = match.get("kickoff")
+        if ko is not None and pd.Timestamp(ko) < self.now_fn():
+            warnings.append("Le match semble déjà commencé.")
+        if note:
+            warnings.append(note)
+        stake = picks.cote_stake(best["prob"], best["odds"], tier) if (best and tier != "Passe") else 0.0
+        self._log_book(match, stat, book, lines, mu, mu_b, alpha)
+        return fmt.fmt_cote({"home": match["home"], "away": match["away"], "league": match["league"], "kickoff": ko,
+                             "stat": stat, "book": book, "mu": mu, "mu_book": mu_b, "gap": gap, "margin": margin,
+                             "rows": rows, "best": best, "tier": tier, "stake": stake, "reason": reason, "warnings": warnings})
+
+    def _log_book(self, match: dict, stat: str, book: str, lines: dict, mu: float, mu_b: float, alpha: float):
+        if self.store is None:
+            return
+        ko = match.get("kickoff")
+        ko_s = ""
+        if ko is not None:
+            t = pd.Timestamp(ko)
+            ko_s = (t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")).strftime("%Y-%m-%d %H:%M")
+        ts = self.now_fn().tz_convert("UTC").strftime("%Y-%m-%d %H:%M:%S")
+        rows = [{"ts_utc": ts, "bookmaker": book, "ligue": match["league"], "domicile": match["home"],
+                 "exterieur": match["away"], "coup_envoi_utc": ko_s, "marche": stat, "ligne": ln, "cote_plus": o,
+                 "cote_moins": u, "mu_modele": round(mu, 3), "mu_book": round(mu_b, 3), "alpha": round(alpha, 4),
+                 "p_plus": round(float(markets.total_over_prob(mu, alpha, ln)), 4), "statut": "en cours", "total_reel": ""}
+                for ln, (o, u) in sorted(lines.items())]
+        try:
+            self.store.add_book(rows)
+        except Exception as exc:
+            log.warning("Enregistrement des cotes impossible : %s", exc)
+
+    def settle_book(self) -> int:
+        """Règle les cotes saisies avec /cote : récupère le total réel (corners, cartons, fautes, tirs cadrés) une fois le match joué."""
+        if self.store is None:
+            return 0
+        now, todo = self.now_fn(), []
+        for r in self.store.get_book():
+            if str(r.get("statut")) != "en cours":
+                continue
+            ko = pd.to_datetime(str(r.get("coup_envoi_utc") or ""), utc=True, errors="coerce")
+            known = bool(pd.notna(ko))
+            ref = ko if known else pd.to_datetime(str(r.get("ts_utc") or ""), utc=True, errors="coerce")
+            if pd.isna(ref) or now - ref < (SETTLE_DELAY if known else pd.Timedelta(days=2)):
+                continue
+            todo.append((r, ref, known))
+        if not todo:
+            return 0
+        res = self._results(sorted({str(r["ligue"]) for r, _, _ in todo}))
+        if not len(res):
+            return 0
+        n = 0
+        for r, ref, known in todo:
+            day = ref.tz_localize(None).normalize()
+            sel = res[(res["league"] == r["ligue"]) & (res["home"] == r["domicile"]) & (res["away"] == r["exterieur"])
+                      & ((res["date"] - day).abs() <= pd.Timedelta(days=1 if known else 4))]
+            cols = self.STAT_COLS.get(str(r.get("marche")))
+            if not len(sel) or not cols:
+                continue
+            x = sel.iloc[0].to_dict()
+            a, b = _f(x.get(cols[0])), _f(x.get(cols[1]))
+            if a is None or b is None:
+                continue
+            try:
+                self.store.update_book(r["_row"], {"statut": "réglé", "total_reel": a + b})
+                n += 1
+            except Exception as exc:
+                log.warning("Mise à jour des cotes saisies impossible : %s", exc)
+        return n
+
+    def cmd_mesure(self) -> str:
+        """Le modèle prédit-il le total réel mieux que le bookmaker ? Calculé sur les cotes saisies avec /cote."""
+        if self.store is None:
+            return "Mémoire non initialisée."
+        try:
+            self.settle_book()
+        except Exception as exc:
+            log.warning("Règlement des cotes saisies : %s", exc)
+        try:
+            rows = self.store.get_book()
+        except Exception as exc:
+            return f"Lecture impossible : {fmt.E(type(exc).__name__)}"
+        by, seen, n_open = {}, set(), 0
+        for r in rows:
+            if str(r.get("statut")) == "en cours":
+                n_open += 1
+                continue
+            y, st = _f(r.get("total_reel")), str(r.get("marche"))
+            if y is None or str(r.get("statut")) != "réglé":
+                continue
+            key = (str(r.get("ligue")), str(r.get("domicile")), str(r.get("exterieur")), st)
+            d = by.setdefault(st, {"matches": {}, "bets": []})
+            mm, mb = _f(r.get("mu_modele")), _f(r.get("mu_book"))
+            if mm is not None and mb is not None and key not in d["matches"]:
+                d["matches"][key] = (mm, mb, y)
+            line, po, o, u = (_f(r.get(k)) for k in ("ligne", "p_plus", "cote_plus", "cote_moins"))
+            if None in (line, po, o, u):
+                continue
+            for side, p, odds, win in (("P", po, o, y > line), ("M", 1.0 - po, u, y < line)):
+                bk = (key, line, side)
+                if bk not in seen and p * odds - 1.0 >= config.COTE_MIN_EV and p >= config.COTE_MIN_PROB:
+                    seen.add(bk)
+                    d["bets"].append((odds, bool(win)))
+        out = {"n_open": n_open, "by_stat": {}, "n_matches": 0}
+        for st, d in by.items():
+            ms, bets = list(d["matches"].values()), d["bets"]
+            if not ms:
+                continue
+            out["by_stat"][st] = {
+                "n": len(ms), "mae_model": float(np.mean([abs(a - y) for a, _b, y in ms])),
+                "mae_book": float(np.mean([abs(b - y) for _a, b, y in ms])), "n_bets": len(bets),
+                "hit": float(np.mean([w for _o, w in bets])) if bets else 0.0,
+                "roi": float(np.mean([(o - 1.0) if w else -1.0 for o, w in bets])) if bets else 0.0}
+            out["n_matches"] += len(ms)
+        return fmt.fmt_mesure(out)
+
     # ------------------------------------------------------------------ règlement des paris
     def _results(self, leagues) -> pd.DataFrame:
         frames = []
@@ -4791,6 +5212,9 @@ class Engine:
                 lines.append(f"✅ Mémoire : Google Sheets ({fmt.E(self.store.email)})")
             else:
                 lines.append(f"⚠️ Mémoire temporaire : {fmt.E(getattr(self.store, 'reason', ''))}")
+        for (lg, st), d in sorted(self.drift.items()):
+            lines.append(f"📈 Niveau {fmt.STAT_NOUN[st]} · {fmt.E(lg)} : {d['ratio'] - 1.0:+.0%} sur {config.LEVEL_WINDOW_DAYS // 30} mois "
+                         f"({'recalé' if d['applied'] else 'non corrigé : paris automatiques du marché ignorés'})")
         if sources.LAST_CREDITS is not None:
             lines.append(f"The Odds API : {sources.LAST_CREDITS} crédits restants ce mois-ci")
         return "\n".join(lines)
@@ -4888,6 +5312,12 @@ class Engine:
                 out = self.cmd_final(arg)
                 if out:
                     self.send_fn(out)
+            elif cmd == "cote":
+                if not self._wait_ready():
+                    return
+                self.send_fn(self.cmd_cote(arg))
+            elif cmd in ("mesure", "mesures"):
+                self.send_fn(self.cmd_mesure())
             elif cmd == "bilan":
                 self.send_fn(self.cmd_bilan())
             elif cmd == "statut":
